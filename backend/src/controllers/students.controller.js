@@ -5,6 +5,11 @@ import { BedAllocation, Room, Student, User, StudentAttendance, Floor, HostelBlo
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { env } from '../config/env.js';
 import { getStudentFinancialSummary } from '../services/finance.service.js';
+import {
+  createNotification,
+  createNotificationsForRecipients,
+  getActiveUserIdsByRoles,
+} from '../services/notification.service.js';
 
 const VALID_YEARS = ['1st Year', '2nd Year', '3rd Year', '4th Year', '5th Year'];
 
@@ -414,11 +419,97 @@ export const updateStudentStatus = asyncHandler(async (req, res) => {
     },
   });
 
+  // Capture previous status BEFORE updating (needed for change detection)
+  const previousStatus = created ? null : attendance.status;
+
   if (!created) {
     await attendance.update({ status });
   }
 
   await student.update({ status });
+
+  // ── Attendance Notifications ──────────────────────────────────────────────
+  // Rules:
+  //  1. Student must have a linked userId
+  //  2. Status must have actually changed (or be a new meaningful record)
+  //  3. Notifications fire AFTER all DB operations succeed
+  try {
+    const statusChanged = created
+      ? status !== 'Not Marked'       // new record — notify if meaningful
+      : status !== previousStatus;    // correction — notify only if different
+
+    if (student.userId && statusChanged) {
+      const dateFormatted = new Date(targetDate).toLocaleDateString('en-IN', {
+        day: '2-digit', month: 'short', year: 'numeric',
+      });
+
+      let notifType    = null;
+      let notifTitle   = '';
+      let notifMessage = '';
+
+      if (!created && previousStatus && previousStatus !== 'Not Marked' && status !== 'Not Marked') {
+        // Existing meaningful record changed to a different meaningful status
+        // e.g. Absent→Present, Present→Late, Leave→Absent
+        notifType    = 'attendance_updated';
+        notifTitle   = `Attendance Updated — ${dateFormatted}`;
+        notifMessage = `Your attendance for ${dateFormatted} has been updated from ${previousStatus} to ${status}.`;
+      } else {
+        // New record OR transition from/to 'Not Marked' — use the specific event type
+        switch (status) {
+          case 'Absent':
+            notifType    = 'student_absent';
+            notifTitle   = `Attendance Marked Absent — ${dateFormatted}`;
+            notifMessage = `Your attendance has been marked Absent for ${dateFormatted}. Contact your rector if this is incorrect.`;
+            break;
+          case 'Late':
+            notifType    = 'student_late';
+            notifTitle   = `Late Arrival Recorded — ${dateFormatted}`;
+            notifMessage = `Your attendance has been recorded as Late Entry for ${dateFormatted}.`;
+            break;
+          case 'Outing':
+            notifType    = 'student_outing';
+            notifTitle   = `Outing Recorded — ${dateFormatted}`;
+            notifMessage = `Your outing has been recorded for ${dateFormatted}.`;
+            break;
+          case 'Leave':
+            notifType    = 'leave_approved';
+            notifTitle   = `Leave Approved — ${dateFormatted}`;
+            notifMessage = `Your leave has been approved for ${dateFormatted}.`;
+            break;
+          case 'Present':
+            notifType    = 'student_present';
+            notifTitle   = `Attendance Marked Present — ${dateFormatted}`;
+            notifMessage = `Your attendance has been marked Present for ${dateFormatted}.`;
+            break;
+          case 'Not Marked':
+            // Not Marked does not warrant a notification
+            break;
+          default:
+            break;
+        }
+      }
+
+      if (notifType) {
+        // eventKey is unique per student + date + resulting type
+        // Acts as final deduplication guard if same update is submitted twice
+        const eventKey = `attendance_${notifType}_${student.id}_${targetDate}`;
+
+        await createNotification({
+          recipientId:   student.userId,
+          type:          notifType,
+          title:         notifTitle,
+          message:       notifMessage,
+          referenceId:   attendance.id,
+          referenceType: 'StudentAttendance',
+          eventKey,
+        });
+      }
+    }
+  } catch (notifError) {
+    // Notifications must never break attendance marking
+    console.error('[Notification] Failed to send attendance notification:', notifError.message);
+  }
+  // ── End Attendance Notifications ─────────────────────────────────────────
 
   res.json({ data: { id: student.id, status, date: targetDate } });
 });
@@ -1242,6 +1333,81 @@ export const verifyPayment = asyncHandler(async (req, res) => {
 
   // 11. Get updated financial summary after payment
   const updatedSummary = await getStudentFinancialSummary(req.params.id);
+
+  // ── Notifications ───────────────────────────────────────────────────────────
+  try {
+    const paymentId = result.payment.id;
+    const amountFormatted = `₹${requestedAmount.toLocaleString('en-IN')}`;
+    const receiptNo = result.payment.receiptNo;
+
+    // 1. Notify student — Razorpay payment success
+    if (student.userId) {
+      await createNotification({
+        recipientId: student.userId,
+        type: 'payment_success',
+        title: `Razorpay Payment Successful — ${amountFormatted}`,
+        message: `Your online payment of ${amountFormatted} via Razorpay was successful. Transaction ID: ${razorpay_payment_id}. Receipt: ${receiptNo}.`,
+        referenceId: paymentId,
+        referenceType: 'Payment',
+        eventKey: `payment_success_${razorpay_payment_id}`,
+      });
+
+      // 2. Notify student — receipt generated
+      await createNotification({
+        recipientId: student.userId,
+        type: 'receipt_generated',
+        title: 'Payment Receipt Generated',
+        message: `Your payment receipt (${receiptNo}) for ${amountFormatted} via Razorpay is now available.`,
+        referenceId: paymentId,
+        referenceType: 'Payment',
+        eventKey: `receipt_generated_${paymentId}`,
+      });
+
+      // 3. Fee due reminder if balance still remains
+      if (updatedSummary.balanceDue > 0) {
+        const balanceFormatted = `₹${updatedSummary.balanceDue.toLocaleString('en-IN')}`;
+        await createNotification({
+          recipientId: student.userId,
+          type: 'fee_due_reminder',
+          title: 'Outstanding Fee Balance',
+          message: `Your remaining hostel fee balance is ${balanceFormatted}. Please pay at the earliest.`,
+          referenceId: student.id,
+          referenceType: 'Student',
+          eventKey: `fee_due_after_payment_${paymentId}`,
+        });
+      }
+    }
+
+    // 4. Notify all admins — Razorpay payment received
+    const adminIds = await getActiveUserIdsByRoles(['admin']);
+    if (adminIds.length > 0) {
+      await createNotificationsForRecipients(adminIds, {
+        type: 'payment_success',
+        title: `Online Payment Received — ${student.firstName} ${student.lastName}`,
+        message: `Razorpay payment of ${amountFormatted} received from student ${student.registrationNumber} (${student.firstName} ${student.lastName}). Transaction ID: ${razorpay_payment_id}.`,
+        referenceId: paymentId,
+        referenceType: 'Payment',
+        eventKey: `payment_success_admin_${razorpay_payment_id}`,
+      });
+
+      // 5. Fee overdue alert to admins if balance still > 0
+      if (updatedSummary.balanceDue > 0) {
+        const balanceFormatted = `₹${updatedSummary.balanceDue.toLocaleString('en-IN')}`;
+        await createNotificationsForRecipients(adminIds, {
+          type: 'fee_overdue',
+          title: `Outstanding Balance — ${student.firstName} ${student.lastName}`,
+          message: `Student ${student.registrationNumber} still has an outstanding balance of ${balanceFormatted} after the latest Razorpay payment.`,
+          referenceId: student.id,
+          referenceType: 'Student',
+          eventKey: `fee_overdue_admin_after_${paymentId}`,
+        });
+      }
+    }
+  } catch (notifError) {
+    // Notifications must never break payment verification
+    console.error('[Notification] Failed to send payment_success notifications:', notifError.message);
+  }
+  // ── End Notifications ───────────────────────────────────────────────────────
 
   res.json({ 
     message: 'Payment verified and recorded successfully.', 

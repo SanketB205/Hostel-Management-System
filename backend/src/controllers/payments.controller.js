@@ -3,6 +3,11 @@ import { sequelize } from '../config/database.js';
 import { Student, Payment } from '../models/index.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { getStudentFinancialSummary } from '../services/finance.service.js';
+import {
+  createNotification,
+  createNotificationsForRecipients,
+  getActiveUserIdsByRoles,
+} from '../services/notification.service.js';
 
 // ── Get student payment summary and history ───────────────────────────────────
 
@@ -133,6 +138,87 @@ export const createPayment = asyncHandler(async (req, res) => {
 
   // Get updated financial summary after payment creation
   const updatedSummary = await getStudentFinancialSummary(studentId);
+
+  // ── Notifications ───────────────────────────────────────────────────────────
+  try {
+    // Re-fetch student to get registrationNumber and userId
+    const student = await Student.findByPk(studentId, { attributes: ['id', 'registrationNumber', 'userId', 'firstName', 'lastName'] });
+
+    if (student) {
+      const paymentId = result.id;
+      const amountFormatted = `₹${parseFloat(result.amount).toLocaleString('en-IN')}`;
+      const mode = result.paymentMode;
+
+      // 1. Notify student — payment recorded
+      if (student.userId) {
+        await createNotification({
+          recipientId: student.userId,
+          type: 'payment_recorded',
+          title: `Payment of ${amountFormatted} Recorded`,
+          message: `Your ${mode} payment of ${amountFormatted} has been recorded. Receipt No: ${result.receiptNo}.`,
+          referenceId: paymentId,
+          referenceType: 'Payment',
+          eventKey: `payment_recorded_${paymentId}`,
+        });
+
+        // 2. Notify student — receipt generated
+        await createNotification({
+          recipientId: student.userId,
+          type: 'receipt_generated',
+          title: 'Payment Receipt Generated',
+          message: `Your payment receipt (${result.receiptNo}) for ${amountFormatted} via ${mode} is now available.`,
+          referenceId: paymentId,
+          referenceType: 'Payment',
+          eventKey: `receipt_generated_${paymentId}`,
+        });
+
+        // 3. If balance still remains after this payment → fee due reminder
+        if (updatedSummary.balanceDue > 0) {
+          const balanceFormatted = `₹${updatedSummary.balanceDue.toLocaleString('en-IN')}`;
+          await createNotification({
+            recipientId: student.userId,
+            type: 'fee_due_reminder',
+            title: 'Outstanding Fee Balance',
+            message: `Your remaining hostel fee balance is ${balanceFormatted}. Please pay at the earliest.`,
+            referenceId: student.id,
+            referenceType: 'Student',
+            eventKey: `fee_due_after_payment_${paymentId}`,
+          });
+        }
+      }
+
+      // 4. Notify all admins — payment recorded
+      const adminIds = await getActiveUserIdsByRoles(['admin']);
+      if (adminIds.length > 0) {
+        await createNotificationsForRecipients(adminIds, {
+          type: 'payment_recorded',
+          title: `Payment Recorded — ${student.firstName} ${student.lastName}`,
+          message: `${mode} payment of ${amountFormatted} recorded for student ${student.registrationNumber} (${student.firstName} ${student.lastName}). Receipt: ${result.receiptNo}.`,
+          referenceId: paymentId,
+          referenceType: 'Payment',
+          eventKey: `payment_recorded_admin_${paymentId}`,
+        });
+
+        // 5. Notify admins if student is overdue (balance > 0 and no prior payments)
+        if (updatedSummary.balanceDue > 0 && updatedSummary.totalPaid <= parseFloat(result.amount)) {
+          // This was their first payment but balance still remains → fee overdue for admin
+          const balanceFormatted = `₹${updatedSummary.balanceDue.toLocaleString('en-IN')}`;
+          await createNotificationsForRecipients(adminIds, {
+            type: 'fee_overdue',
+            title: `Outstanding Balance — ${student.firstName} ${student.lastName}`,
+            message: `Student ${student.registrationNumber} still has an outstanding balance of ${balanceFormatted} after the latest payment.`,
+            referenceId: student.id,
+            referenceType: 'Student',
+            eventKey: `fee_overdue_admin_after_${paymentId}`,
+          });
+        }
+      }
+    }
+  } catch (notifError) {
+    // Notifications must never break payment recording
+    console.error('[Notification] Failed to send payment_recorded notifications:', notifError.message);
+  }
+  // ── End Notifications ───────────────────────────────────────────────────────
 
   // Return created payment with updated financial summary
   res.status(201).json({

@@ -1,59 +1,25 @@
-import React, { useContext, useState, useEffect } from 'react';
-import { complaints } from '../api';
+import { useContext } from 'react';
 import { 
   AppBar, 
   Toolbar, 
   IconButton, 
   InputBase, 
-  Badge, 
   Box,
   Typography,
   useTheme
 } from '@mui/material';
-import { Search, Bell, Menu as MenuIcon, Moon, Sun } from 'lucide-react';
+import { Search, Menu as MenuIcon, Moon, Sun } from 'lucide-react';
 import { ColorModeContext } from '../contexts/ThemeContext';
 import { useAuth } from '../contexts/AuthContext';
 import { useNavigate } from 'react-router-dom';
 import ProfileAvatar from './ProfileAvatar';
+import NotificationDropdown from './NotificationDropdown';
 
 export default function Header({ handleDrawerToggle }) {
   const theme = useTheme();
   const colorMode = useContext(ColorModeContext);
   const { user } = useAuth();
   const navigate = useNavigate();
-  const [complaintCount, setComplaintCount] = useState(0);
-
-  useEffect(() => {
-    if (!user) return;
-    
-    let active = true;
-    const fetchCount = async () => {
-      try {
-        if (user.role === 'student') {
-          // Student: count ALL own complaints (not just pending)
-          const res = await complaints.listMine();
-          if (active) setComplaintCount((res.data || []).length);
-        } else if (user.role === 'rector') {
-          // Rector: count ALL student complaints (not just pending)
-          const res = await complaints.listAll({ creatorRole: 'student' });
-          if (active) setComplaintCount((res.data || []).length);
-        } else if (user.role === 'admin') {
-          // Admin: count ALL complaints from both students AND rectors
-          const res = await complaints.listAll(); // No creatorRole filter = get all
-          if (active) setComplaintCount((res.data || []).length);
-        }
-      } catch (err) {
-        console.error('Failed to fetch complaint count in Header:', err);
-      }
-    };
-
-    fetchCount();
-    const interval = setInterval(fetchCount, 30000);
-    return () => {
-      active = false;
-      clearInterval(interval);
-    };
-  }, [user]);
 
   const email = user?.email || 'admin@example.com';
   const role = user?.role || 'admin';
@@ -114,17 +80,7 @@ export default function Header({ handleDrawerToggle }) {
 
         {/* Right Actions */}
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-          <IconButton 
-            sx={{ 
-              backgroundColor: 'background.default', 
-              border: 1, borderColor: 'divider',
-              '&:hover': { backgroundColor: 'action.hover' }
-            }}
-          >
-            <Badge badgeContent={complaintCount} color="error" sx={{ '& .MuiBadge-badge': { fontWeight: 700 } }}>
-              <Bell size={20} color={theme.palette.text.secondary} />
-            </Badge>
-          </IconButton>
+          <NotificationDropdown />
 
           <IconButton 
             onClick={colorMode.toggleColorMode}

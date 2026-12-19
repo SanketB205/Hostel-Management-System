@@ -2,6 +2,11 @@ import { Op } from 'sequelize';
 import { sequelize } from '../config/database.js';
 import { BedAllocation, Complaint, ComplaintTimeline, Room, Staff, Student, User } from '../models/index.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
+import {
+  createNotification,
+  createNotificationsForRecipients,
+  getActiveUserIdsByRoles,
+} from '../services/notification.service.js';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -125,6 +130,28 @@ export const raiseComplaint = asyncHandler(async (req, res) => {
       actorId: req.user.id,
     }, { transaction: t });
 
+    // Generate persistent notifications inside the same transaction
+    const creatorRole = req.user.role;
+    const creatorName = `${student.firstName} ${student.lastName}`.trim();
+    const recipientRoles = creatorRole === 'student' ? ['admin', 'rector'] : ['admin'];
+    const recipientIds = await getActiveUserIdsByRoles(recipientRoles, {
+      transaction: t,
+      excludeUserIds: [req.user.id],
+    });
+
+    await createNotificationsForRecipients(
+      recipientIds,
+      {
+        title: creatorRole === 'student' ? 'New Student Complaint' : 'New Rector Complaint',
+        message: `${creatorName} submitted complaint ${created.complaintNumber}: ${created.title}`,
+        type: 'complaint_created',
+        referenceId: created.id,
+        referenceType: 'complaint',
+        eventKey: `complaint_created:${created.id}`,
+      },
+      { transaction: t }
+    );
+
     return created;
   });
 
@@ -195,17 +222,19 @@ export const listAllComplaints = asyncHandler(async (req, res) => {
   }
 
   // Support filtering by creator role (student or rector)
-  // If creatorRole is specified and not 'All', filter by the user's role
+  // Rectors can only view student complaints through this endpoint (own rector complaints use /api/complaints/my)
+  const effectiveCreatorRole = req.user.role === 'rector' ? 'student' : creatorRole;
+
   const includesWithOptionalRoleFilter = detailIncludes.map(inc => {
     if (inc.as !== 'student') return inc;
     
     const studentInclude = { ...inc, required: true };
     
-    // Apply role filter only if creatorRole is specified and not 'All'
-    if (creatorRole && creatorRole !== 'All') {
+    // Apply role filter when specified and not 'All'
+    if (effectiveCreatorRole && effectiveCreatorRole !== 'All') {
       studentInclude.include = (inc.include || []).map(nested => {
         if (nested.as !== 'user') return nested;
-        return { ...nested, where: { role: creatorRole }, required: true };
+        return { ...nested, where: { role: effectiveCreatorRole }, required: true };
       });
     }
     
@@ -222,42 +251,29 @@ export const listAllComplaints = asyncHandler(async (req, res) => {
 });
 
 export const getComplaint = asyncHandler(async (req, res) => {
-  // Use the same role filter as listAllComplaints — only student-raised complaints
-  const includesWithRoleFilter = detailIncludes.map(inc => {
-    if (inc.as !== 'student') return inc;
-    return {
-      ...inc,
-      required: true,
-      include: (inc.include || []).map(nested => {
-        if (nested.as !== 'user') return nested;
-        return { ...nested, where: { role: 'student' }, required: true };
-      }),
-    };
-  });
-
-  const complaint = await Complaint.findByPk(req.params.id, { include: includesWithRoleFilter });
+  const complaint = await Complaint.findByPk(req.params.id, { include: detailIncludes });
   if (!complaint) return res.status(404).json({ message: 'Complaint not found.' });
+
+  const creatorRole = complaint.student?.user?.role;
+  // Rectors can view all student complaints and only their own rector complaints
+  if (req.user.role === 'rector' && creatorRole !== 'student' && complaint.student?.userId !== req.user.id) {
+    return res.status(403).json({ message: 'Access denied.' });
+  }
+
   res.json({ data: complaint });
 });
 
-// ── Admin / Rector: update status / assign / resolve ─────────────────────────
+// ── Admin / Rector: update status / resolve ──────────────────────────────────
 
 export const updateComplaint = asyncHandler(async (req, res) => {
-  // Fetch with role filter so rector-raised complaints can't be found via this route
-  const includesWithRoleFilter = detailIncludes.map(inc => {
-    if (inc.as !== 'student') return inc;
-    return {
-      ...inc,
-      required: true,
-      include: (inc.include || []).map(nested => {
-        if (nested.as !== 'user') return nested;
-        return { ...nested, where: { role: 'student' }, required: true };
-      }),
-    };
-  });
-
-  const complaint = await Complaint.findByPk(req.params.id, { include: includesWithRoleFilter });
+  const complaint = await Complaint.findByPk(req.params.id, { include: detailIncludes });
   if (!complaint) return res.status(404).json({ message: 'Complaint not found.' });
+
+  const creatorRole = complaint.student?.user?.role;
+  // Only Admin can update Rector complaints; Rector can update Student complaints only
+  if (req.user.role === 'rector' && creatorRole !== 'student') {
+    return res.status(403).json({ message: 'Access denied.' });
+  }
 
   const { status, assignedToId, resolutionNotes } = req.body;
 
@@ -270,9 +286,15 @@ export const updateComplaint = asyncHandler(async (req, res) => {
   const staff = await Staff.findOne({ where: { userId: req.user.id } });
 
   await sequelize.transaction(async (t) => {
-    const updates = {};
+    const lockedComplaint = await Complaint.findByPk(complaint.id, {
+      transaction: t,
+      lock: t.LOCK.UPDATE,
+    });
 
-    if (status && status !== complaint.status) {
+    const updates = {};
+    let createdTimeline = null;
+
+    if (status && status !== lockedComplaint.status) {
       updates.status = status;
 
       // Track the transition in the timeline
@@ -283,8 +305,8 @@ export const updateComplaint = asyncHandler(async (req, res) => {
         'Rejected':    'Complaint Rejected',
       };
 
-      await ComplaintTimeline.create({
-        complaintId: complaint.id,
+      createdTimeline = await ComplaintTimeline.create({
+        complaintId: lockedComplaint.id,
         label: TIMELINE_LABELS[status] || status,
         actorId: req.user.id,
       }, { transaction: t });
@@ -300,9 +322,9 @@ export const updateComplaint = asyncHandler(async (req, res) => {
     if (assignedToId !== undefined) {
       updates.assignedToId = assignedToId || null;
       // Add assignment timeline entry only if it's a new assignment
-      if (assignedToId && assignedToId !== complaint.assignedToId) {
+      if (assignedToId && assignedToId !== lockedComplaint.assignedToId) {
         await ComplaintTimeline.create({
-          complaintId: complaint.id,
+          complaintId: lockedComplaint.id,
           label: 'Assigned to Staff',
           actorId: req.user.id,
         }, { transaction: t });
@@ -313,7 +335,33 @@ export const updateComplaint = asyncHandler(async (req, res) => {
       updates.resolutionNotes = resolutionNotes.trim();
     }
 
-    await complaint.update(updates, { transaction: t });
+    await lockedComplaint.update(updates, { transaction: t });
+
+    // Notify only the original complaint creator when the status actually changed
+    if (createdTimeline && (creatorRole === 'student' || creatorRole === 'rector')) {
+      const recipientUserId = complaint.student?.userId;
+      if (recipientUserId && recipientUserId !== req.user.id) {
+        const isResolved = status === 'Resolved';
+        const notifType = isResolved ? 'complaint_resolved' : 'complaint_status_updated';
+        const notifTitle = isResolved ? 'Complaint Resolved' : 'Complaint Status Updated';
+        const notifMessage = isResolved
+          ? `Your complaint ${lockedComplaint.complaintNumber} (${lockedComplaint.title}) has been resolved.`
+          : `Your complaint ${lockedComplaint.complaintNumber} (${lockedComplaint.title}) status changed to ${status}.`;
+
+        await createNotification(
+          {
+            recipientId: recipientUserId,
+            title: notifTitle,
+            message: notifMessage,
+            type: notifType,
+            referenceId: lockedComplaint.id,
+            referenceType: 'complaint',
+            eventKey: `${notifType}:${lockedComplaint.id}:${createdTimeline.id}`,
+          },
+          { transaction: t }
+        );
+      }
+    }
   });
 
   const updated = await Complaint.findByPk(complaint.id, { include: detailIncludes });
@@ -323,8 +371,13 @@ export const updateComplaint = asyncHandler(async (req, res) => {
 // ── Admin / Rector: delete a complaint ───────────────────────────────────────
 
 export const deleteComplaint = asyncHandler(async (req, res) => {
-  const complaint = await Complaint.findByPk(req.params.id);
+  const complaint = await Complaint.findByPk(req.params.id, { include: detailIncludes });
   if (!complaint) return res.status(404).json({ message: 'Complaint not found.' });
+
+  if (req.user.role === 'rector' && complaint.student?.user?.role !== 'student') {
+    return res.status(403).json({ message: 'Access denied.' });
+  }
+
   await complaint.destroy();
   res.status(204).send();
 });

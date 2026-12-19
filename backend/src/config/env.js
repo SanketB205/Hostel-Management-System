@@ -8,10 +8,17 @@ if (process.env.NODE_ENV === 'production') {
   });
 }
 
+const rawFrontendUrls = process.env.FRONTEND_URL || 'http://localhost:5173,http://localhost:5174';
+const frontendUrls = rawFrontendUrls
+  .split(',')
+  .map((url) => url.trim())
+  .filter(Boolean);
+
 export const env = {
   nodeEnv: process.env.NODE_ENV || 'development',
   port: Number(process.env.PORT || 5000),
-  frontendUrl: process.env.FRONTEND_URL || 'http://localhost:5173',
+  frontendUrl: frontendUrls[0] || 'http://localhost:5173',
+  frontendUrls,
   db: {
     host: process.env.DB_HOST || '127.0.0.1',
     port: Number(process.env.DB_PORT || 3306),

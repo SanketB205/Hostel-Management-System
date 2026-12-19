@@ -12,6 +12,7 @@ export { Payment } from './Payment.js';
 export { Department } from './Department.js';
 export { Course } from './Course.js';
 export { RegistrationSequence } from './RegistrationSequence.js';
+export { Notification } from './Notification.js';
 
 import { User } from './User.js';
 import { HostelBlock } from './HostelBlock.js';
@@ -27,6 +28,7 @@ import { Payment } from './Payment.js';
 import { Department } from './Department.js';
 import { Course } from './Course.js';
 import { RegistrationSequence } from './RegistrationSequence.js';
+import { Notification } from './Notification.js';
 
 // Department & Course associations
 Department.hasMany(Course, { foreignKey: 'departmentId', as: 'courses', onDelete: 'CASCADE' });
@@ -66,3 +68,7 @@ StudentAttendance.belongsTo(Student, { foreignKey: 'studentId', as: 'student' })
 // Payment associations
 Student.hasMany(Payment, { foreignKey: 'studentId', as: 'payments', onDelete: 'CASCADE' });
 Payment.belongsTo(Student, { foreignKey: 'studentId', as: 'student' });
+
+// Notification associations
+User.hasMany(Notification, { foreignKey: 'recipientId', as: 'notifications', onDelete: 'CASCADE' });
+Notification.belongsTo(User, { foreignKey: 'recipientId', as: 'recipient' });

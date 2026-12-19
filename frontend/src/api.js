@@ -210,3 +210,20 @@ export const payments = {
   /** Delete a payment record (Admin only) */
   delete: (paymentId) => request('DELETE', `/payments/${paymentId}`),
 };
+
+// ── Notifications ─────────────────────────────────────────────────────────────
+export const notifications = {
+  /** List notifications and unread count for the authenticated user */
+  list: (params = {}) => {
+    const qs = new URLSearchParams(
+      Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '')
+    ).toString();
+    return request('GET', `/notifications${qs ? `?${qs}` : ''}`);
+  },
+  /** Get unread notification count for the authenticated user */
+  unreadCount: () => request('GET', '/notifications/unread-count'),
+  /** Mark a single notification as read */
+  markAsRead: (id) => request('PATCH', `/notifications/${id}/read`),
+  /** Mark all notifications as read */
+  markAllAsRead: () => request('PATCH', '/notifications/read-all'),
+};

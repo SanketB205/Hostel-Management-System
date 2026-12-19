@@ -13,11 +13,12 @@ import { bootstrapRouter } from './routes/bootstrap.routes.js';
 import { complaintsRouter } from './routes/complaints.routes.js';
 import { departmentsRouter } from './routes/departments.routes.js';
 import paymentsRouter from './routes/payments.routes.js';
+import { notificationsRouter } from './routes/notifications.routes.js';
 
 export const app = express();
 
 app.use(helmet());
-app.use(cors({ origin: env.frontendUrl, credentials: true }));
+app.use(cors({ origin: env.frontendUrls, credentials: true }));
 app.use(express.json({ limit: '1mb' }));
 app.use(morgan(env.nodeEnv === 'production' ? 'combined' : 'dev'));
 
@@ -31,6 +32,7 @@ app.use('/api/bootstrap', bootstrapRouter);
 app.use('/api/complaints', complaintsRouter);
 app.use('/api/departments', departmentsRouter);
 app.use('/api/payments', paymentsRouter);
+app.use('/api/notifications', notificationsRouter);
 
 app.use(notFound);
 app.use(errorHandler);
