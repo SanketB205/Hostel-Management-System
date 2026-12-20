@@ -472,7 +472,7 @@ export default function RoomCard({ room }) {
                       displayEmpty
                       MenuProps={{
                         container: document.body,
-                        PaperProps: { sx: { maxHeight: 240, zIndex: 2000 } },
+                        slotProps: { paper: { sx: { maxHeight: 240, zIndex: 2000 } } },
                         sx: { zIndex: 2000 },
                       }}
                       sx={{ borderRadius: '8px' }}
@@ -594,7 +594,7 @@ export default function RoomCard({ room }) {
                     onClick={() => {
                       handleCloseStatusTransfer();
                       setDialogOpen(false);
-                      navigate(`/students/edit/${student.id}?focus=hostel`);
+                      navigate(`/students/edit/${student.id}?focus=hostel&transferReason=${encodeURIComponent(pendingStatus || '')}`);
                     }}
                     sx={{
                       backgroundColor: '#4F46E5',

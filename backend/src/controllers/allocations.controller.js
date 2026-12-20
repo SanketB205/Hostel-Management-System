@@ -1,6 +1,7 @@
 import { sequelize } from '../config/database.js';
-import { BedAllocation, Room, Student } from '../models/index.js';
+import { BedAllocation, Floor, HostelBlock, Room, Student } from '../models/index.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
+import { createNotification } from '../services/notification.service.js';
 
 /**
  * Recalculates and persists the computed occupancy status on a room.
@@ -46,6 +47,48 @@ export const allocateBed = asyncHandler(async (req, res) => {
     await updateRoomStatus(room, transaction);
     return created;
   });
+
+  // ── Room Allocated Notification ──────────────────────────────────────────
+  // Fires AFTER the transaction commits successfully.
+  // Does not break allocation if notification fails.
+  try {
+    if (allocation && allocation.studentId) {
+      // Re-fetch student to get userId and room details with floor/block
+      const [student, roomWithDetails] = await Promise.all([
+        Student.findByPk(allocation.studentId, { attributes: ['id', 'userId', 'firstName', 'lastName'] }),
+        Room.findByPk(allocation.roomId, {
+          attributes: ['number'],
+          include: [{
+            model: Floor, as: 'floor', attributes: ['floorNumber'],
+            include: [{ model: HostelBlock, as: 'block', attributes: ['name'] }],
+          }],
+        }),
+      ]);
+
+      if (student?.userId) {
+        const roomLabel = roomWithDetails
+          ? [
+              roomWithDetails.floor?.block?.name,
+              roomWithDetails.floor?.floorNumber != null ? `Floor ${roomWithDetails.floor.floorNumber}` : null,
+              `Room ${roomWithDetails.number}`,
+            ].filter(Boolean).join(', ')
+          : `Room ${allocation.roomId}`;
+
+        await createNotification({
+          recipientId:   student.userId,
+          type:          'room_allocated',
+          title:         'Room Allocated',
+          message:       `You have been allocated ${roomLabel}, Bed ${allocation.bedNumber}.`,
+          referenceId:   allocation.id,
+          referenceType: 'BedAllocation',
+          eventKey:      `room_allocated_${allocation.id}`,
+        });
+      }
+    }
+  } catch (notifError) {
+    console.error('[Notification] room_allocated (direct) failed:', notifError.message);
+  }
+  // ── End Notification ──────────────────────────────────────────────────────
 
   res.status(201).json({ data: allocation });
 });
