@@ -11,6 +11,9 @@ import {
   getActiveUserIdsByRoles,
 } from '../services/notification.service.js';
 
+// Validated transfer reasons for room_changed notifications
+const VALID_TRANSFER_REASONS = ['Maintenance', 'Reserved'];
+
 const VALID_YEARS = ['1st Year', '2nd Year', '3rd Year', '4th Year', '5th Year'];
 
 // Converts any date string (YYYY-MM-DD or ISO) → DDMMYYYY password
@@ -1044,6 +1047,13 @@ export const updateStudent = asyncHandler(async (req, res) => {
     }
   }
 
+  // ── Notification state — declared here so they survive outside the transaction ──
+  let _notifPrevRoomNumber = null;
+  let _notifIsFirstAlloc   = false;
+  let _notifIsRoomChange   = false;
+  let _notifNewAllocId     = null;
+  let _notifAllocationData = null; // reference to allocationData for use post-tx
+
   await sequelize.transaction(async (transaction) => {
     // 0. Resolve normalized department/course/year fields
     const academicFields = await resolveAcademicFields(req.body);
@@ -1063,6 +1073,7 @@ export const updateStudent = asyncHandler(async (req, res) => {
 
     // 3. Update allocation details if provided
     const allocationData = req.body.allocation;
+    _notifAllocationData = allocationData; // expose to post-tx notification block
     if (allocationData && allocationData.roomNumber && allocationData.bedNumber) {
       // Find current active allocation
       const activeAlloc = await BedAllocation.findOne({
@@ -1093,6 +1104,12 @@ export const updateStudent = asyncHandler(async (req, res) => {
           await activeAlloc.update({ status: 'transferred', vacatedAt: new Date() }, { transaction });
         }
 
+        // ── Capture notification context ──────────────────────────────────
+        _notifPrevRoomNumber = activeAlloc?.room?.number || null;
+        _notifIsFirstAlloc   = !activeAlloc;
+        _notifIsRoomChange   = !!activeAlloc && activeAlloc.room?.number !== newRoomNumber;
+        // ── End capture ───────────────────────────────────────────────────────
+
         // Allocate new room/bed
         const room = await Room.findOne({ where: { number: newRoomNumber }, transaction, lock: transaction.LOCK.UPDATE });
         if (!room) throw Object.assign(new Error('Selected room was not found in the database.'), { status: 404 });
@@ -1109,12 +1126,13 @@ export const updateStudent = asyncHandler(async (req, res) => {
         });
         if (occupiedBed) throw Object.assign(new Error('Selected bed is already allocated.'), { status: 409 });
 
-        await BedAllocation.create({
+        const newAlloc = await BedAllocation.create({
           studentId: student.id,
           roomId: room.id,
           bedNumber: newBedNumber,
           allocatedAt: allocationData.allocatedAt || new Date(),
         }, { transaction });
+        _notifNewAllocId = newAlloc.id;
 
         await room.update({
           status: occupiedBeds + 1 >= room.capacity ? 'Full' : 'Occupied',
@@ -1122,6 +1140,57 @@ export const updateStudent = asyncHandler(async (req, res) => {
       }
     }
   });
+
+  // ── Hostel Notifications (fire AFTER transaction commits) ─────────────────
+  // Wrapped in try/catch — notification failures must never break allocation.
+  if (_notifNewAllocId && (_notifIsFirstAlloc || _notifIsRoomChange)) {
+    try {
+      // Use the already-fetched student object — req.params.id is not aliased as 'id'
+      const notifStudent = await Student.findByPk(student.id, {
+        attributes: ['id', 'userId', 'firstName', 'lastName'],
+      });
+
+      if (notifStudent?.userId) {
+        const rawReason   = _notifAllocationData?.transferReason;
+        const validReason = VALID_TRANSFER_REASONS.includes(rawReason) ? rawReason : null;
+        const newRoomNum  = String(_notifAllocationData?.roomNumber || '').trim().toUpperCase();
+
+        if (_notifIsFirstAlloc) {
+          // Initial allocation
+          await createNotification({
+            recipientId:   notifStudent.userId,
+            type:          'room_allocated',
+            title:         'Room Allocated',
+            message:       `You have been allocated Room ${newRoomNum}, Bed ${_notifAllocationData?.bedNumber}.`,
+            referenceId:   _notifNewAllocId,
+            referenceType: 'BedAllocation',
+            eventKey:      `room_allocated_${_notifNewAllocId}`,
+          });
+        } else if (_notifIsRoomChange) {
+          // Room transfer
+          let reasonPhrase = '';
+          if (validReason === 'Maintenance') {
+            reasonPhrase = ' because your previous room requires maintenance';
+          } else if (validReason === 'Reserved') {
+            reasonPhrase = ' because your previous room is required for a reservation';
+          }
+
+          await createNotification({
+            recipientId:   notifStudent.userId,
+            type:          'room_changed',
+            title:         'Room Changed',
+            message:       `Your room has been changed from Room ${_notifPrevRoomNumber} to Room ${newRoomNum}${reasonPhrase}.`,
+            referenceId:   _notifNewAllocId,
+            referenceType: 'BedAllocation',
+            eventKey:      `room_changed_${notifStudent.id}_${_notifNewAllocId}`,
+          });
+        }
+      }
+    } catch (notifError) {
+      console.error('[Notification] hostel notification failed:', notifError.message);
+    }
+  }
+  // ── End Hostel Notifications ──────────────────────────────────────────────
 
   res.json({ message: 'Student details updated successfully.', data: student });
 });

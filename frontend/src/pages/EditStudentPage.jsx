@@ -138,6 +138,8 @@ export default function EditStudentPage() {
 
   const searchParams = useMemo(() => new URLSearchParams(location.search), [location.search]);
   const isTransferMode = useMemo(() => searchParams.get('focus') === 'hostel' || searchParams.get('transfer') === 'true', [searchParams]);
+  // Transfer reason forwarded from RoomCard via URL — 'Maintenance' or 'Reserved'
+  const transferReason = useMemo(() => searchParams.get('transferReason') || null, [searchParams]);
   const [transferModeEnabled, setTransferModeEnabled] = useState(isTransferMode);
 
   useEffect(() => {
@@ -515,9 +517,12 @@ export default function EditStudentPage() {
           return;
         }
         payload.allocation = {
-          roomNumber:  data.roomNumber,
-          bedNumber:   data.bedNumber,
-          allocatedAt: data.allocationDate?.format?.('YYYY-MM-DD') || data.allocationDate || new Date().toISOString().slice(0, 10),
+          roomNumber:   data.roomNumber,
+          bedNumber:    data.bedNumber,
+          allocatedAt:  data.allocationDate?.format?.('YYYY-MM-DD') || data.allocationDate || new Date().toISOString().slice(0, 10),
+          // Forward the transfer reason (Maintenance / Reserved) for notification purposes.
+          // Backend validates this value; missing or invalid values are handled gracefully.
+          transferReason: transferReason || undefined,
         };
       }
 
